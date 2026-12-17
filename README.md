@@ -1,16 +1,22 @@
 # libtorrent: µTP path MTU recovery
 
-On a Linux seedbox, 87.6% of a million outgoing IPv4 µTP data packets had
-**exactly 548 bytes of UDP payload**. We traced 98 calls to
-`utp_socket_manager::mtu_for_dest()`. All 98 returned 548.
+Restarting qBittorrent cleared a 548-byte ceiling on new µTP connections.
+**The patch gives libtorrent a way to recover without a restart.** Once
+every ten minutes, one new connection can probe above the shared ceiling
+without disconnecting other peers. Only an acknowledged larger probe can
+raise the ceiling through this recovery mechanism.
 
-This fork lets one new connection per socket manager retry path MTU
-discovery above the shared limit every ten minutes. A larger probe must
-be acknowledged before it can raise that limit.
+CPU time per uploaded GB fell **34% after restarting qBittorrent with
+stock libtorrent**. That comparison motivated the patch. It does not
+measure the performance of this fork.
 
 [Patch and regression test](https://github.com/angristan/libtorrent-utp-recovery/commit/56b6244a2ce7c34382bf23b552288e556464a60c) · [Upstream RC_2_1 base](https://github.com/arvidn/libtorrent/tree/29f4901b1be2de886b7f6fc6c64f99d22d6603f3) · [Original VPN workaround](https://github.com/arvidn/libtorrent/pull/532)
 
 ## Why 548 bytes?
+
+In a capture of one million outgoing IPv4 µTP data packets, 87.6% had
+exactly 548 bytes of UDP payload. All 98 traced calls to
+`utp_socket_manager::mtu_for_dest()` returned 548.
 
 Libtorrent starts with a conservative floor derived from a 576-byte IPv4
 packet. The capture point was the tunnel interface, before WireGuard
@@ -50,6 +56,25 @@ interval has zero width. Older connections can still send larger packets.
 The shared value can move in either direction while those connections
 remain active.
 
+## Why a restart helped
+
+Restarting qBittorrent destroys the socket manager and disconnects every
+peer. The new manager starts with three unrestricted entries. The patch
+keeps the manager running and can replace a single entry instead.
+
+```text
+  Starting state                  [  548,   548,   548]  ceiling = 548 B
+    |
+    +-- stock: restart            [65536, 65536, 65536]  normal path budgets
+    |
+    +-- patched: no restart
+          one retry allowed       [  548,   548,   548]  others still capped
+          example: 1200 B ACKed   [ 1200,   548,   548]  ceiling = 1200 B
+```
+
+The ceiling limits discovery on **new** connections. Raising it does not
+resize packets on existing connections.
+
 ## What the patch changes
 
 ```text
@@ -83,7 +108,7 @@ connections. A probe that raises the peer's floor and exceeds the shared
 limit enters the ring. Smaller successful probes don't lower it. Three
 subsequent failures can still bring it down.
 
-## Measurements
+## Restart benchmark: stock libtorrent on both sides
 
 Intel N100, Linux, qBittorrent 5.3.1, libtorrent 2.1.3, WireGuard,
 1 Gb/s Ethernet, 14 seeded torrents. Both five-minute windows below
@@ -126,6 +151,8 @@ including a loopback transfer.
 The test injects ACKs; it doesn't reproduce a VPN black hole. A packet
 that works on one path may fail on another, and a quiet peer may consume
 a retry without ever probing. Ten minutes is an experimental interval.
+
+## Patched trial: early observations
 
 The patched host's mean IPv4 µTP payload was 1,389 bytes at startup,
 1,305 at two minutes, 1,275 at four and 1,284 at fourteen. Restarting
