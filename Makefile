@@ -192,7 +192,7 @@ EXTRA_DIST = \
   COPYING \
   AUTHORS \
   NEWS \
-  README.rst \
+  README.md \
   ChangeLog \
   $(DOCS_PAGES) \
   $(DOCS_IMAGES)
@@ -768,7 +768,7 @@ TRY_SIGNAL = \
   try_signal_msvc.hpp \
   try_signal_posix.hpp \
   LICENSE \
-  README.rst \
+  README.md \
   Jamfile \
   CMakeLists.txt
 
@@ -894,7 +894,7 @@ LIBSIM_EXTRA = \
   Jamfile \
   Jamroot.jam \
   LICENSE \
-  README.rst
+  README.md
 
 LIBSIM_TESTS = \
   acceptor.cpp \

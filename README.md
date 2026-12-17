@@ -1,72 +1,135 @@
-# libtorrent: recovering from a 548-byte µTP ceiling
+# libtorrent: µTP path MTU recovery
 
-**Why did restarting a torrent client cut CPU time per uploaded GB by a third?**
-On a gigabit seedbox, we traced a shared packet-size limit that left new µTP
-connections unable to probe above 548 bytes. This experimental fork gives
-one connection at a time a chance to discover a larger path MTU.
+On a Linux seedbox, 87.6% of a million outgoing IPv4 µTP data packets had
+**exactly 548 bytes of UDP payload**. We traced 98 calls to
+`utp_socket_manager::mtu_for_dest()`. All 98 returned 548.
 
-[Read the patch and regression test](https://github.com/angristan/libtorrent-utp-recovery/commit/56b6244a2ce7c34382bf23b552288e556464a60c) · [Upstream base](https://github.com/arvidn/libtorrent/tree/29f4901b1be2de886b7f6fc6c64f99d22d6603f3) · [License](LICENSE)
+This fork lets one new connection per socket manager retry path MTU
+discovery above the shared limit every ten minutes. A larger probe must
+be acknowledged before it can raise that limit.
 
-## What we measured on stock libtorrent
+[Patch and regression test](https://github.com/angristan/libtorrent-utp-recovery/commit/56b6244a2ce7c34382bf23b552288e556464a60c) · [Upstream RC_2_1 base](https://github.com/arvidn/libtorrent/tree/29f4901b1be2de886b7f6fc6c64f99d22d6603f3) · [Original VPN workaround](https://github.com/arvidn/libtorrent/pull/532)
 
-qBittorrent 5.3.1, libtorrent 2.1.3, Linux, Intel N100, WireGuard (MTU 1420),
-14 seeded torrents. Two five-minute windows on the same host:
+## Why 548 bytes?
+
+Libtorrent starts with a conservative floor derived from a 576-byte IPv4
+packet. The capture point was the tunnel interface, before WireGuard
+encapsulation. With no IP options or µTP extensions:
+
+```text
+|<------------------- 576 B IPv4 packet ------------------->|
+| IPv4 (20) | UDP (8) | uTP (20) | data (528)              |
+                      |<------- 548 B UDP payload --------->|
+```
+
+The interface MTU was 1,420 bytes. The 548-byte value came from
+[libtorrent's initial floor](include/libtorrent/aux_/utp_stream.hpp#L951),
+not the tunnel configuration.
+
+## Where discovery gets stuck
+
+If a connection times out after repeated sends of a packet larger than
+its known working floor, the [timeout handler](src/utp_stream.cpp#L3510-L3520)
+records its current probe size. The [socket manager](include/libtorrent/aux_/utp_socket_manager.hpp#L109-L124)
+keeps three values in a ring shared across destinations. Each starts at
+65,536. The **maximum** of the three limits the initial search range for
+new connections.
+
+```text
+                     Linux uprobes, stock libtorrent 2.1.3
+
+  calls     budget              selection             result
+     61       1472      min(1472, max(548, 548, 548))   548
+     37       1452      min(1452, max(548, 548, 548))   548
+
+  first probe = (floor + ceiling) / 2 = (548 + 548) / 2 = 548
+```
+
+A new connection can't discover a larger packet size when the search
+interval has zero width. Older connections can still send larger packets.
+The shared value can move in either direction while those connections
+remain active.
+
+## What the patch changes
+
+```text
+  new connection
+        |
+        v
+  budget > shared limit? -- no --> use normal budget
+        |
+       yes
+        |
+  retry due? ------------- no --> use shared limit
+        |
+       yes
+        |
+        +--> rearm timer; use normal budget for this connection
+                              |
+                     per-path discovery
+                       /              \
+              larger probe ACKed      no ACK
+                      |                  |
+              record proven size      keep timeout fallback
+```
+
+The [first restricted lookup](src/utp_socket_manager.cpp#L94-L102) arms
+the timer. The next eligible lookup after expiry consumes the retry.
+Nothing runs periodically on an idle socket manager. The normal budget
+is a ceiling, not the size of the first packet sent.
+
+The [ACK path](src/utp_stream.cpp#L2190-L2197) also learns from existing
+connections. A probe that raises the peer's floor and exceeds the shared
+limit enters the ring. Smaller successful probes don't lower it. Three
+subsequent failures can still bring it down.
+
+## Measurements
+
+Intel N100, Linux, qBittorrent 5.3.1, libtorrent 2.1.3, WireGuard,
+1 Gb/s Ethernet, 14 seeded torrents. Both five-minute windows below
+used **unpatched** libtorrent.
 
 | Metric | Before restart | After restart |
 | --- | ---: | ---: |
-| Connections (average) | 159 | 159 |
+| Mean connections | 159 | 159 |
 | Upload | 84.3 MB/s | 109.1 MB/s |
-| Outgoing packets/s on the NIC | 154,259 | 85,154 |
+| NIC transmit packets/s | 154,259 | 85,154 |
 | Host CPU busy | 80.5% | 69.3% |
 | Host CPU-seconds per uploaded GB | 38.2 | 25.4 |
 
-**These are restart measurements, not a benchmark of the patch.** CPU cost
-fell 34%, but the peer mix and TCP/µTP split changed too. CPU cost is busy
-core-seconds divided by decimal GB uploaded, not just the client process.
+CPU cost is busy core-seconds divided by decimal GB uploaded.
+It fell 34% after a restart. The TCP/µTP split and peers changed too,
+so this comparison cannot isolate the effect of packet size.
 
-## How we found it
+```text
+  stock, after restart     mean UDP payload     shared ceiling
+         +6 s                     1387 B             1391 B
+         +1 min                   1380 B             1380 B
+         +5 min                   1333 B             1336 B
+        +10 min                   1234 B             1115 B
+```
 
-- In a million-packet sample before WireGuard encryption, 87.6% of outgoing
-  IPv4 µTP data packets had exactly 548 bytes of UDP payload (576 minus
-  20 IPv4 and 8 UDP header bytes). That includes the µTP header.
-- Linux uprobes captured 98 calls to `mtu_for_dest()`. All three saved
-  limits were 548 on every call. All 98 returned 548, even though the
-  initial budgets were 1,472 or 1,452 bytes.
-- After restarting, mean payload rose to about 1,387 bytes, then fell to
-  1,234 bytes by minute ten. We missed the first six seconds of the trace.
-  Of 42 subsequent writes, 15 lowered the shared limit, 5 raised it and
-  22 left it unchanged. The limit affects **new** connections, so existing
-  ones can still send larger packets.
+Tracing resumed six seconds after startup. Of 42 observed writes, 15
+lowered the ceiling, 5 raised it and 22 left it unchanged. All 8,138
+observed decisions matched the selection rule. The trace doesn't tell
+us why each packet went unacknowledged.
 
-The [original fallback](https://github.com/arvidn/libtorrent/pull/532)
-protects paths that silently drop oversized packets. The socket manager
-takes the maximum of three recent restrictions. Once all three reach the
-floor, new connections cannot independently discover a better path.
-We don't know why each individual probe failed.
+## Validation and limits
 
-## What changes
+The [regression test](test/test_utp.cpp#L150-L196) injects three 548-byte
+restrictions and advances the manager clock. Stock stayed at 548 after
+11 simulated minutes. The patched test checks a single retry, a failed
+retry, recovery to 1,200 bytes, the IPv6 budget and renewed fallback.
+All three `test_utp` cases passed on the patched upstream base and 2.1.3,
+including a loopback transfer.
 
-After ten minutes of restricted starts, the next eligible connection
-gets its normal discovery range. Others stay capped. An acknowledged
-probe above the shared limit can raise it to the size that worked.
-Failures can still lower the limit. No fixed MTU, periodic restart or
-change to WireGuard is required.
+The test injects ACKs; it doesn't reproduce a VPN black hole. A packet
+that works on one path may fail on another, and a quiet peer may consume
+a retry without ever probing. Ten minutes is an experimental interval.
 
-The limit is still shared: success on one path does not guarantee success
-on another. A retry can also land on a peer that sends or requests little
-data. The interval is experimental.
+The patched host's mean IPv4 µTP payload was 1,389 bytes at startup,
+1,305 at two minutes, 1,275 at four and 1,284 at fourteen. Restarting
+stock also restored large packets. **Sustained performance is still
+under test.**
 
-## Validation
-
-The stock manager stayed at 548 after 11 simulated minutes. All three
-`test_utp` cases passed with the patch on the upstream base and on 2.1.3,
-including a loopback transfer. The regression injects limits and probe
-acknowledgements; it does not simulate a real VPN black hole.
-
-In the first 14 minutes of a live trial, sampled mean IPv4 µTP payloads
-were 1,389 → 1,305 → 1,275 → 1,284 bytes. A restart alone also restores
-large packets. The open question is whether recovery lasts under churn.
-
-For the original project and build instructions, see
-[libtorrent](https://github.com/arvidn/libtorrent) and its
-[documentation](https://libtorrent.org/).
+[Upstream libtorrent](https://github.com/arvidn/libtorrent) · [Documentation](https://libtorrent.org/) · [License](LICENSE)
