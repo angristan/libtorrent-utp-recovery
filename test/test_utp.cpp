@@ -16,6 +16,8 @@ see LICENSE file.
 #include "libtorrent/time.hpp"
 #include "libtorrent/aux_/path.hpp"
 #include "libtorrent/aux_/utp_stream.hpp"
+#include "libtorrent/aux_/utp_socket_manager.hpp"
+#include "libtorrent/performance_counters.hpp"
 #include <tuple>
 #include <functional>
 
@@ -143,4 +145,51 @@ TORRENT_TEST(compare_less_wrap)
 	TEST_CHECK(!compare_less_wrap(200, 100, 0xffff));
 	TEST_CHECK(compare_less_wrap(0xfff0, 0x000f, 0xffff)); // wrap
 	TEST_CHECK(!compare_less_wrap(0xfff0, 0xff00, 0xffff));
+}
+
+TORRENT_TEST(utp_mtu_recovery)
+{
+	io_context ios;
+	aux::session_settings sett;
+	counters cnt;
+	aux::utp_socket_manager sm({}, {}, ios, sett, cnt, nullptr);
+	auto const addr = address_v4::loopback();
+	auto const v6 = address_v6::loopback();
+	int const normal = sm.mtu_for_dest(addr);
+	int const normal_v6 = sm.mtu_for_dest(v6);
+	TEST_CHECK(normal > 548);
+	TEST_CHECK(normal_v6 > 548 && normal_v6 < normal);
+
+	// Three failed paths suppress larger probes on unrelated connections.
+	sm.restrict_mtu(548);
+	sm.restrict_mtu(548);
+	TEST_EQUAL(sm.mtu_for_dest(addr), normal);
+	sm.restrict_mtu(548);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 548);
+
+	// Give just one new connection a chance to discover a better path.
+	auto const now = clock_type::now();
+	sm.tick(now + minutes(9));
+	TEST_EQUAL(sm.mtu_for_dest(addr), 548);
+	sm.tick(now + minutes(11));
+	TEST_EQUAL(sm.mtu_for_dest(v6), normal_v6);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 548);
+
+	// A failed retry must not release the cap or postpone the next retry.
+	sm.tick(now + minutes(16));
+	sm.restrict_mtu(548);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 548);
+	sm.tick(now + minutes(22));
+	TEST_EQUAL(sm.mtu_for_dest(addr), normal);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 548);
+
+	// Only raise the shared ceiling as far as the acknowledged probe.
+	sm.mtu_probe_acked(1200);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 1200);
+	sm.mtu_probe_acked(900);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 1200);
+	sm.mtu_probe_acked(normal);
+	TEST_EQUAL(sm.mtu_for_dest(v6), normal_v6);
+	for (int i = 0; i < 3; ++i) sm.restrict_mtu(800);
+	TEST_EQUAL(sm.mtu_for_dest(addr), 800);
 }

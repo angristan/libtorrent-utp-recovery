@@ -2191,6 +2191,7 @@ std::uint32_t utp_socket_impl::ack_packet(packet_ptr p, time_point const receive
 	{
 		TORRENT_ASSERT(p->mtu_probe);
 		// our mtu probe was acked!
+		if (p->size > m_mtu_floor) m_sm.mtu_probe_acked(p->size);
 		m_mtu_floor = std::max(m_mtu_floor, p->size);
 		update_mtu_limits();
 	}

@@ -47,6 +47,7 @@ namespace libtorrent::aux {
 
 	void utp_socket_manager::tick(time_point now)
 	{
+		m_last_tick = now;
 		for (auto i = m_utp_sockets.begin()
 			, end(m_utp_sockets.end()); i != end;)
 		{
@@ -62,7 +63,7 @@ namespace libtorrent::aux {
 		}
 	}
 
-	int utp_socket_manager::mtu_for_dest(address const& addr) const
+	int utp_socket_manager::mtu_for_dest(address const& addr)
 	{
 		int mtu = 0;
 		if (aux::is_teredo(addr)) mtu = TORRENT_TEREDO_MTU;
@@ -90,7 +91,15 @@ namespace libtorrent::aux {
 			else mtu -= TORRENT_IPV6_HEADER;
 		}
 
-		return std::min(mtu, restrict_mtu());
+		// Once every connection starts with the same low ceiling, none
+		// can discover a larger MTU. Let one new connection try the full
+		// path range without lifting the restriction for the others.
+		int const limit = restrict_mtu();
+		if (mtu <= limit) return mtu;
+		bool const retry = m_last_tick >= m_next_mtu_probe;
+		if (retry || m_next_mtu_probe == time_point::max())
+			m_next_mtu_probe = m_last_tick + minutes(10);
+		return retry ? mtu : limit;
 	}
 
 	void utp_socket_manager::send_packet(std::weak_ptr<utp_socket_interface> sock

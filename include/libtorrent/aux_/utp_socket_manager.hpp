@@ -44,7 +44,7 @@ namespace aux {
 		virtual ~utp_socket_interface() = default;
 	};
 
-	struct utp_socket_manager
+	struct TORRENT_EXTRA_EXPORT utp_socket_manager
 	{
 		using send_fun_t = std::function<void(std::weak_ptr<utp_socket_interface>
 			, udp::endpoint const&
@@ -99,7 +99,7 @@ namespace aux {
 		int loss_multiplier() const { return m_sett.get_int(settings_pack::utp_loss_multiplier); }
 		int cwnd_reduce_timer() const { return m_sett.get_int(settings_pack::utp_cwnd_reduce_timer); }
 
-		int mtu_for_dest(address const& addr) const;
+		int mtu_for_dest(address const& addr);
 		int num_sockets() const { return int(m_utp_sockets.size()); }
 
 		void defer_ack(utp_socket_impl* s);
@@ -110,6 +110,12 @@ namespace aux {
 		{
 			m_restrict_mtu[std::size_t(m_mtu_idx)] = mtu;
 			m_mtu_idx = (m_mtu_idx + 1) % int(m_restrict_mtu.size());
+		}
+
+		void mtu_probe_acked(int const mtu)
+		{
+			// Don't let smaller paths lower the limit on successful probes.
+			if (mtu > restrict_mtu()) restrict_mtu(mtu);
 		}
 
 		int restrict_mtu() const
@@ -180,6 +186,8 @@ namespace aux {
 
 		std::array<int, 3> m_restrict_mtu;
 		int m_mtu_idx = 0;
+		time_point m_last_tick = clock_type::now();
+		time_point m_next_mtu_probe = time_point::max();
 
 		// this is  passed on to the instantiate connection
 		// if this is non-nullptr it will create SSL connections over uTP
